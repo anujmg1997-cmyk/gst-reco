@@ -27,18 +27,26 @@ def main():
     assert is_valid_gstin(gstin)
     d_from, d_to = period_bounds((2026, 10), (2026, 10))
 
+    register = []
     out_docs, in_docs = tally.load_from_files(
-        [os.path.join(out, "tally_masters.xml"), os.path.join(out, "tally_vouchers.xml")], gstin, d_from, d_to)
+        [os.path.join(out, "tally_masters.xml"), os.path.join(out, "tally_vouchers.xml")], gstin, d_from, d_to,
+        register=register)
     print(f"Books: {len(out_docs)} outward, {len(in_docs)} inward")
     for d in out_docs + in_docs:
         print(f"  {d.direction} {d.doc_type} {d.inv_no:14} {d.gstin:16} pos={d.pos} tx={d.taxable:>10} "
               f"I={d.igst} C={d.cgst} S={d.sgst} rates={[rl.rate for rl in d.rate_lines]} {d.warnings}")
-    assert len(in_docs) == 8, "6 purchase vouchers + 2 GST journals (cancelled and non-GST journals skipped)"
+    assert len(in_docs) == 9, "7 purchase vouchers + 2 GST journals (cancelled and non-GST journals skipped)"
+    p8 = next(d for d in in_docs if d.voucher_no == "P8")
+    assert p8.rcm and p8.igst == 1800, ("RCM from ledger setting, tax worked out", p8.rcm, p8.igst, p8.cgst)
+    adj = [r for r in register if r["kind"] == "RCMADJ"]
+    assert adj and adj[0]["igst"] == 1800, adj
     j1 = next(d for d in in_docs if d.voucher_no == "J1")
     assert (j1.doc_type, j1.inv_no, j1.party, j1.taxable, j1.cgst) == ("INV", "GS/120", "Gamma Supplies", 10000, 900)
     j2 = next(d for d in in_docs if d.voucher_no == "J2")
     assert (j2.doc_type, j2.inv_no, j2.taxable) == ("DN", "AT-RET-1", 1000), (j2.doc_type, j2.inv_no, j2.taxable)
-    assert len(out_docs) == 6, "out-of-period voucher must be skipped"
+    assert len(out_docs) == 7, "out-of-period and cancelled vouchers must be skipped"
+    s7 = next(d for d in out_docs if d.voucher_no == "S/007")
+    assert s7.items and s7.items[0].hsn == "998313" and s7.items[0].uqc == "NA", s7.items
     p6 = next(d for d in in_docs if d.voucher_no == "P6")
     assert p6.taxable == 30000, "TDS ledger must not inflate taxable value"
 
@@ -58,7 +66,12 @@ def main():
         print("  ", s)
 
     month_docs = [d for d in out_docs]
-    data, warns, summ = gstr1_builder.build_gstr1(month_docs, gstin, "102026")
+    data, warns, summ = gstr1_builder.build_gstr1(month_docs, gstin, "102026", register=register)
+    docs13 = {d["doc_num"]: d["docs"] for d in data["doc_issue"]["doc_det"]}
+    print("Table 13:", docs13)
+    assert docs13[1][0]["from"] == "S/001" and docs13[1][0]["to"] == "S/007" and docs13[1][0]["cancel"] == 1
+    assert docs13[1][0]["net_issue"] == 6 and docs13[5][0]["totnum"] == 1
+    assert any(h["hsn_sc"] == "998313" and h["uqc"] == "NA" for h in data["hsn"]["hsn_b2b"])
     print("\nGSTR-1 sections:", [k for k in data if k not in ("gstin", "fp", "version", "hash")])
     print("Summary:", summ)
     print("Warnings:", warns)
@@ -75,7 +88,7 @@ def main():
     assert all(r["status"] == reco.MATCHED for r in b2)
     print("\nSales vs own GSTR-1 JSON round-trip: all matched")
 
-    rows3b = gstr3b.compute_3b(out_docs, in_docs, portal, rows, gstin)
+    rows3b = gstr3b.compute_3b(out_docs, in_docs, portal, rows, gstin, None, adj)
     print("\nGSTR-3B:")
     for sec, label, v in rows3b:
         print(f"  {sec:8} {label[:60]:60} {v}")

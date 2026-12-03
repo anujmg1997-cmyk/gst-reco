@@ -15,7 +15,8 @@ def _sum(docs, pred=lambda d: True):
     return {h: r2(v) for h, v in t.items()}
 
 
-def compute_3b(out_docs, in_books, portal_2b, purchase_rows=None, company_gstin="", claimed=None):
+def compute_3b(out_docs, in_books, portal_2b, purchase_rows=None, company_gstin="", claimed=None,
+               rcm_journals=None):
     """Returns list of (section, label, dict(taxable, igst, cgst, sgst, cess)) rows.
     claimed: the purchase-reco rows the user ticked. When given, ITC (4A) comes only from them; each
     row uses its GSTR-2B figures, or the books figures if the bill is not in 2B."""
@@ -31,6 +32,11 @@ def compute_3b(out_docs, in_books, portal_2b, purchase_rows=None, company_gstin=
     else:
         rcm = _sum(portal_2b, lambda d: d.rcm)
         rows.append(("3.1(d)", "Inward supplies liable to reverse charge (per 2B)", rcm))
+
+    if rcm_journals:
+        booked = {h: r2(sum(j.get(h, 0.0) for j in rcm_journals)) for h in HEADS if h != "taxable"}
+        rows.append(("Books", f"Reverse-charge tax booked in Tally journals ({len(rcm_journals)}) – compare "
+                              f"with 3.1(d)", {**booked, "taxable": 0.0}))
 
     # 3.2 inter-state supplies to unregistered persons by place of supply
     by_pos = defaultdict(list)

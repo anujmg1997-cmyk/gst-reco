@@ -297,6 +297,7 @@ class App(tk.Tk):
         self.ran = set()                    # which analyses the user has run: 'purchase', 'sales', '3b'
         self.gstr1_files = []
         self.ticks = {}                     # purchase-reco row key -> claim in GSTR-3B
+        self.tally_register = {}            # (y, m) -> sales document numbers (incl. cancelled), RCM journals
 
     # ------------------------------------------------------------------ style
     def _styles(self):
@@ -834,14 +835,17 @@ class App(tk.Tk):
         cache = os.path.join(self.out_dir(), "tally_raw")
         cid = self.client["id"]
 
+        regs = {}
+
         def work(progress):
-            return tally.fetch_months(c, company, g, months, masters, cache, progress)
+            return tally.fetch_months(c, company, g, months, masters, cache, progress, regs)
 
         def done(res):
             if not self.client or self.client["id"] != cid:
                 return
             self.masters, got = res
             self.tally_cache.update(got)
+            self.tally_register.update(regs)
             self.books_source = "tally"
             self._apply_tally_cache()
             if then:
@@ -936,12 +940,18 @@ class App(tk.Tk):
         g = self.gstin()
         d_from, d_to = period_bounds(*self.periods())
 
+        reg = []
+
         def done(res):
             self.books_source = "files"
             self.tally_cache = {}
+            self.tally_register = {}
+            for r in reg:
+                if r.get("date"):
+                    self.tally_register.setdefault((r["date"].year, r["date"].month), []).append(r)
             self.lbl_stale.configure(text="")
             self._set_books(res)
-        self.run_bg("Reading Tally XML", lambda p: tally.load_from_files(paths, g, d_from, d_to, p), done)
+        self.run_bg("Reading Tally XML", lambda p: tally.load_from_files(paths, g, d_from, d_to, p, reg), done)
 
     def _set_books(self, res):
         self.books_out, self.books_in = res
@@ -1528,7 +1538,7 @@ class App(tk.Tk):
             docs = [d for d in self.books_out if d.inv_date and (d.inv_date.year, d.inv_date.month) == (y, m)]
             if not docs:
                 continue
-            data, warns, summ = gstr1_builder.build_gstr1(docs, g, fp(y, m))
+            data, warns, summ = gstr1_builder.build_gstr1(docs, g, fp(y, m), register=self.tally_register.get((y, m)))
             path = os.path.join(self.out_dir(), f"GSTR1_{g}_{fp(y, m)}.json")
             gstr1_builder.save_gstr1(data, path)
             self.gstr1_files.append(((y, m), path))
@@ -1614,7 +1624,9 @@ class App(tk.Tk):
             return self.info("Load Tally data and GSTR-2B first.")
         self.ran.add("3b")
         self.rows3b = gstr3b.compute_3b(self.books_out, self.books_in, self.p2b, self.purchase_rows or None,
-                                        self.gstin(), self.claimed_rows() if self.purchase_rows else None)
+                                        self.gstin(), self.claimed_rows() if self.purchase_rows else None,
+                                        [r for ym in self.months() for r in self.tally_register.get(ym, [])
+                                         if r.get("kind") == "RCMADJ"])
         tv = self.tv_3b
         tv.delete(*tv.get_children())
         for n, (sec, label, v) in enumerate(self.rows3b):

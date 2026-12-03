@@ -31,8 +31,61 @@ def _itms(doc, inter):
     return out
 
 
-def build_gstr1(docs, company_gstin, fp, include_hsn=True):
-    """docs: outward books docs for ONE month. fp: 'MMYYYY'. Returns (json_dict, warnings, summary)."""
+DOC_NATURE = {"INV": 1, "CN": 5}     # GSTR-1 Table 13: 1 = invoices for outward supply, 5 = credit notes
+
+
+def _series_key(vno):
+    """'S/001/26-27' -> ('S/#/26-27', 1, '001'): the voucher number with its running serial replaced by #."""
+    import re as _re
+    fy = _re.compile(r"(20)?\d{2}[-/](20)?\d{2}")
+    masked = fy.sub(lambda m: "\x00" * len(m.group(0)), vno)
+    runs = [m for m in _re.finditer(r"\d+", masked)]
+    if not runs:
+        return None
+    m = runs[-1]
+    return vno[:m.start()] + "#" + vno[m.end():], int(m.group(0)), m.group(0)
+
+
+def build_doc_issue(register):
+    """Table 13 from the month's sales invoice / credit note numbers (cancelled ones included).
+    Each numbering series becomes one row; gaps in a series are counted as cancelled."""
+    warnings = []
+    det = []
+    for kind, code in DOC_NATURE.items():
+        series = defaultdict(list)
+        odd = 0
+        for r in register:
+            if r.get("kind") != kind:
+                continue
+            k = _series_key(str(r["vno"]))
+            if not k:
+                odd += 1
+                continue
+            series[k[0]].append((k[1], k[2], r["cancelled"]))
+        if odd:
+            warnings.append(f"Table 13: {odd} {'invoice' if kind == 'INV' else 'credit note'} number(s) without "
+                            f"digits – add them in the offline tool")
+        docs = []
+        for i, (tmpl, items) in enumerate(sorted(series.items()), start=1):
+            items.sort()
+            lo, hi = items[0], items[-1]
+            total = hi[0] - lo[0] + 1
+            active = len({n for n, _, c in items if not c})
+            cancel = total - active
+            gaps = total - len({n for n, _, _ in items})
+            if gaps:
+                warnings.append(f"Table 13: series {tmpl.replace('#', '…')} has {gaps} missing number(s) – "
+                                f"counted as cancelled; check Tally")
+            docs.append({"num": i, "from": tmpl.replace("#", lo[1]), "to": tmpl.replace("#", hi[1]),
+                         "totnum": total, "cancel": cancel, "net_issue": total - cancel})
+        if docs:
+            det.append({"doc_num": code, "docs": docs})
+    return ({"doc_det": det} if det else None), warnings
+
+
+def build_gstr1(docs, company_gstin, fp, include_hsn=True, register=None):
+    """docs: outward books docs for ONE month. fp: 'MMYYYY'. register: that month's sales document numbers
+    (see tally.vouchers_to_docs) for Table 13. Returns (json_dict, warnings, summary)."""
     company_gstin = clean_gstin(company_gstin)
     home = company_gstin[:2]
     warnings = []
@@ -149,8 +202,20 @@ def build_gstr1(docs, company_gstin, fp, include_hsn=True):
                 sec[f"hsn_{kind}"] = lst
         out["hsn"] = sec
     if no_hsn:
-        warnings.append(f"{no_hsn} line(s) without HSN (accounting invoices or HSN missing in stock "
-                        f"item) – add HSN summary rows in the offline tool")
+        warnings.append(f"{no_hsn} line(s) without HSN/SAC – set the HSN/SAC on the stock item, or on the sales "
+                        f"ledger (or its group) for service invoices, then generate again")
+    short = sorted({h for kind in ("b2b", "b2c") for (h, _, _) in hsn[kind] if len(str(h)) < 4})
+    if short:
+        warnings.append(f"HSN/SAC shorter than 4 digits: {', '.join(short)} – the portal needs 4 or 6 digits "
+                        f"depending on turnover")
+    if register is not None:
+        doc_issue, w = build_doc_issue(register)
+        warnings += w
+        if doc_issue:
+            out["doc_issue"] = doc_issue
+            summary["Table 13 (documents)"] = [sum(len(d["docs"]) for d in doc_issue["doc_det"]), 0.0, 0.0]
+        else:
+            warnings.append("Table 13: no sales voucher numbers found for this month")
     summ = [(k, v[0], r2(v[1]), r2(v[2])) for k, v in summary.items()]
     return out, warnings, summ
 

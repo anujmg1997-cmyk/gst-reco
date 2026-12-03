@@ -91,8 +91,9 @@ def _collection_request(coll, type_, fetch, company=None, d_from=None, d_to=None
 
 VOUCHER_FETCH = ("DATE,VOUCHERNUMBER,VOUCHERTYPENAME,PARTYLEDGERNAME,PARTYNAME,PARTYGSTIN,"
                  "REFERENCE,REFERENCEDATE,PLACEOFSUPPLY,STATENAME,ISCANCELLED,ISOPTIONAL,ISDELETED,"
-                 "ALLLEDGERENTRIES.LIST,LEDGERENTRIES.LIST,ALLINVENTORYENTRIES.LIST,INVENTORYENTRIES.LIST")
-VOUCHER_FILTER = ('<SYSTEM TYPE="Formulae" NAME="GSTRVchFilter">NOT $IsCancelled AND NOT $IsOptional'
+                 "ALLLEDGERENTRIES.LIST,LEDGERENTRIES.LIST,ALLINVENTORYENTRIES.LIST,INVENTORYENTRIES.LIST,"
+                 "ISREVERSECHARGEAPPLICABLE,GSTNATUREOFRETURN,VCHGSTCLASS")
+VOUCHER_FILTER = ('<SYSTEM TYPE="Formulae" NAME="GSTRVchFilter">NOT $IsOptional'
                   ' AND ($$IsSales:$VoucherTypeName OR $$IsPurchase:$VoucherTypeName OR'
                   ' $$IsCreditNote:$VoucherTypeName OR $$IsDebitNote:$VoucherTypeName OR'
                   ' $$IsJournal:$VoucherTypeName)</SYSTEM>')
@@ -131,16 +132,30 @@ class TallyClient:
     def fetch_masters_raw(self, company):
         parts = [
             ("GSTRLedgers", "Ledger", "NAME,PARENT,PARTYGSTIN,GSTDUTYHEAD,TAXTYPE,LEDSTATENAME,"
-                                      "GSTREGISTRATIONTYPE,LEDGSTREGDETAILS.LIST"),
-            ("GSTRGroups", "Group", "NAME,PARENT"),
+                                      "GSTREGISTRATIONTYPE,LEDGSTREGDETAILS.LIST,GSTDETAILS.LIST,HSNDETAILS.LIST,"
+                                      "ISREVERSECHARGEAPPLICABLE,GSTAPPLICABLE,GSTTYPEOFSUPPLY"),
+            ("GSTRGroups", "Group", "NAME,PARENT,GSTDETAILS.LIST,HSNDETAILS.LIST"),
             ("GSTRVchTypes", "VoucherType", "NAME,PARENT"),
             ("GSTRItems", "StockItem", "NAME,BASEUNITS,GSTDETAILS.LIST,HSNDETAILS.LIST"),
         ]
-        return [self.post_raw(_collection_request(c, t, f, company)) for c, t, f in parts]
+        return [self._post_fallback(lambda f, c=c, t=t: _collection_request(c, t, f, company), f, t)
+                for c, t, f in parts]
 
     def fetch_vouchers_raw(self, company, d_from, d_to) -> bytes:
-        return self.post_raw(_collection_request("GSTRVouchers", "Voucher", VOUCHER_FETCH, company,
-                                                 d_from, d_to, ["GSTRVchFilter"], VOUCHER_FILTER))
+        return self._post_fallback(lambda f: _collection_request("GSTRVouchers", "Voucher", f, company, d_from,
+                                                                 d_to, ["GSTRVchFilter"], VOUCHER_FILTER),
+                                   VOUCHER_FETCH, "Voucher")
+
+    _OPTIONAL_FIELDS = ("ISREVERSECHARGEAPPLICABLE", "GSTNATUREOFRETURN", "VCHGSTCLASS", "GSTAPPLICABLE",
+                        "GSTTYPEOFSUPPLY", "GSTDETAILS.LIST", "HSNDETAILS.LIST")
+
+    def _post_fallback(self, make, fetch, type_):
+        """Ask with the extra GST fields; if this Tally release rejects one, ask again without them."""
+        raw = self.post_raw(make(fetch))
+        if b"LINEERROR" in raw[:4000] or b"L\x00I\x00N\x00E\x00E\x00R\x00R\x00O\x00R" in raw[:8000]:
+            keep = ",".join(f for f in fetch.split(",") if f not in self._OPTIONAL_FIELDS or type_ == "StockItem")
+            raw = self.post_raw(make(keep))
+        return raw
 
 
 # ------------------------------------------------------------------ masters
@@ -150,6 +165,8 @@ class TallyMasters:
         self.groups = {}    # name -> parent
         self.vtypes = {}    # name -> parent
         self.items = {}     # name -> dict(unit, gst=[(from, hsn, rate)])
+        self.group_gst = {}  # group name -> [(from, hsn, rate)]
+        self.line_hsn = {}   # ledger -> HSN/SAC seen on voucher lines
         self._under = {}
 
     def load(self, root: ET.Element):
@@ -165,11 +182,14 @@ class TallyMasters:
             self.ledgers[n] = {
                 "parent": _txt(l, "PARENT"), "gstin": clean_gstin(gstin),
                 "duty_head": _txt(l, "GSTDUTYHEAD"), "tax_type": _txt(l, "TAXTYPE"),
-                "state": _txt(l, "LEDSTATENAME"),
+                "state": _txt(l, "LEDSTATENAME"), "gst": _gst_entries(l), "rcm": _rcm_flag(l),
             }
         for g in root.iter("GROUP"):
             if _name(g):
                 self.groups[_name(g)] = _txt(g, "PARENT")
+                gst = _gst_entries(g)
+                if gst:
+                    self.group_gst[_name(g)] = gst
         for v in root.iter("VOUCHERTYPE"):
             if _name(v):
                 self.vtypes[_name(v)] = _txt(v, "PARENT")
@@ -177,24 +197,7 @@ class TallyMasters:
             n = _name(s)
             if not n:
                 continue
-            gst = []
-            for gd in s.iter("GSTDETAILS.LIST"):
-                af = parse_date(_txt(gd, "APPLICABLEFROM"))
-                hsn = _txt(gd, "HSNCODE")
-                igst = central = None
-                for rd in gd.iter("RATEDETAILS.LIST"):
-                    head = _txt(rd, "GSTRATEDUTYHEAD").lower()
-                    if "integrated" in head:
-                        igst = to_float(_txt(rd, "GSTRATE"))
-                    elif "central" in head:
-                        central = to_float(_txt(rd, "GSTRATE"))
-                rate = igst if igst is not None else (central * 2 if central is not None else None)
-                gst.append((af, hsn, rate))
-            for hd in s.iter("HSNDETAILS.LIST"):
-                hsn = _txt(hd, "HSNCODE")
-                if hsn:
-                    gst.append((parse_date(_txt(hd, "APPLICABLEFROM")), hsn, None))
-            self.items[n] = {"unit": _txt(s, "BASEUNITS"), "gst": gst}
+            self.items[n] = {"unit": _txt(s, "BASEUNITS"), "gst": _gst_entries(s)}
         return self
 
     def group_chain(self, g):
@@ -239,14 +242,65 @@ class TallyMasters:
         info = self.items.get(item)
         if not info:
             return "", None, ""
-        hsn, rate = "", None
-        entries = sorted(info["gst"], key=lambda e: e[0] or parse_date("19000101"))
-        for af, h, rt in entries:
-            if af and on_date and af > on_date:
-                continue
-            hsn = h or hsn
-            rate = rt if rt is not None else rate
+        hsn, rate = _gst_on(info["gst"], on_date)
         return hsn, rate, info["unit"]
+
+    def ledger_gst(self, ledger, on_date):
+        """HSN/SAC and rate set on a ledger, else on its group or a parent group (Tally inherits them)."""
+        info = self.ledgers.get(ledger) or {}
+        hsn, rate = _gst_on(info.get("gst") or [], on_date)
+        for g in self.group_chain(info.get("parent", "")):
+            if hsn and rate is not None:
+                break
+            gh, gr = _gst_on(self.group_gst.get(g, []), on_date)
+            hsn = hsn or gh
+            rate = rate if rate is not None else gr
+        return hsn, rate
+
+
+def _gst_on(entries, on_date):
+    hsn, rate = "", None
+    for af, h, rt in sorted(entries, key=lambda e: e[0] or parse_date("19000101")):
+        if af and on_date and af > on_date:
+            continue
+        hsn = h or hsn
+        rate = rt if rt is not None else rate
+    return hsn, rate
+
+
+def _gst_entries(el):
+    """[(applicable_from, hsn, rate)] from a master's GSTDETAILS.LIST / HSNDETAILS.LIST."""
+    out = []
+    for gd in el.iter("GSTDETAILS.LIST"):
+        af = parse_date(_txt(gd, "APPLICABLEFROM"))
+        hsn = _txt(gd, "HSNCODE") or _txt(gd, "HSN")
+        igst = central = None
+        for rd in gd.iter("RATEDETAILS.LIST"):
+            head = _txt(rd, "GSTRATEDUTYHEAD").lower()
+            if "integrated" in head:
+                igst = to_float(_txt(rd, "GSTRATE"))
+            elif "central" in head:
+                central = to_float(_txt(rd, "GSTRATE"))
+        rate = igst if igst is not None else (central * 2 if central is not None else None)
+        if hsn or rate is not None:
+            out.append((af, hsn, rate))
+    for hd in el.iter("HSNDETAILS.LIST"):
+        hsn = _txt(hd, "HSNCODE") or _txt(hd, "HSN")
+        if hsn:
+            out.append((parse_date(_txt(hd, "APPLICABLEFROM")), hsn, None))
+    return out
+
+
+def _rcm_flag(el):
+    """True when any reverse-charge setting under this element is Yes, or a GST nature says reverse charge."""
+    for e in el.iter():
+        tag, text = e.tag.upper(), (e.text or "").strip()
+        if "REVERSECHARGE" in tag and _yes(text):
+            return True
+        if text and _RCM.search(text) and ("NATURE" in tag or "CLASS" in tag or "TAXABILITY" in tag
+                                           or "TYPEOFSUPPLY" in tag):
+            return True
+    return False
 
 
 # ------------------------------------------------------------------ conversion
@@ -304,6 +358,24 @@ def _ledger_lines(v):
             if n:
                 lines.append((n, to_float(_txt(a, "AMOUNT"))))
     return lines, inv
+
+
+def _line_hsn(e):
+    for t in e.iter():
+        if "HSN" in t.tag.upper() or "SACCODE" in t.tag.upper():
+            txt = (t.text or "").strip()
+            if txt[:2].isdigit():
+                return re.sub(r"\D", "", txt)
+    return ""
+
+
+def _rcm_flag_voucher(v):
+    for t in v:              # voucher-level fields only (the lists carry their own tags)
+        tag, text = t.tag.upper(), (t.text or "").strip()
+        if ("REVERSECHARGE" in tag and _yes(text)) or (text and _RCM.search(text) and
+                                                      ("NATURE" in tag or "CLASS" in tag)):
+            return True
+    return False
 
 
 def _parse_qty(s):
@@ -381,14 +453,19 @@ def voucher_to_doc(v, masters: TallyMasters, company_state: str):
         return None
     vdate = parse_date(_txt(v, "DATE"))
 
-    # reverse charge: GST both debited (input credit) and credited (RCM payable), or an RCM-named ledger
+    # reverse charge, any of: GST both debited (input) and credited (RCM payable); an RCM-named ledger;
+    # "reverse charge applicable" on the voucher, the party or an expense ledger in Tally
     tax_amts = [amt for name, amt in lines if tax_head(name, masters.ledgers.get(name))]
     rcm = direction == "in" and dtype == "INV" and (
         (any(a < -0.01 for a in tax_amts) and any(a > 0.01 for a in tax_amts))
-        or any(_RCM.search(name) for name, _ in lines))
+        or any(_RCM.search(name) for name, _ in lines)
+        or _rcm_flag_voucher(v)
+        or any((masters.ledgers.get(name) or {}).get("rcm") for name, _ in lines)
+        or (masters.ledgers.get(party) or {}).get("rcm", False))
 
     heads = defaultdict(float)
     other = party_amt = 0.0
+    other_lines = defaultdict(float)      # income/expense ledger -> amount (for HSN of accounting invoices)
     for name, amt in lines:
         if name == party:
             party_amt += amt
@@ -409,6 +486,7 @@ def voucher_to_doc(v, masters: TallyMasters, company_state: str):
             continue
         else:
             other += amt
+            other_lines[name] += amt
 
     d = Doc(source="books", direction=direction, doc_type=dtype, voucher_type=vtname,
             voucher_no=_txt(v, "VOUCHERNUMBER"), party=party, rcm=rcm)
@@ -447,6 +525,44 @@ def voucher_to_doc(v, masters: TallyMasters, company_state: str):
         hsn, rate, base_unit = masters.item_gst(nm, vdate)
         item_rows.append([nm, hsn or _txt(ie, "GSTHSNNAME"), to_uqc(unit or base_unit), qty,
                           rate, abs(to_float(_txt(ie, "AMOUNT")))])
+
+    # accounting-mode invoices (no stock items): one line per income/expense ledger, HSN/SAC and rate from
+    # the voucher line, the ledger or its group
+    if not item_rows and other_lines and d.taxable:
+        main = 1 if other >= 0 else -1
+        for e in v.findall("ALLLEDGERENTRIES.LIST") or v.findall("LEDGERENTRIES.LIST"):
+            nm = _txt(e, "LEDGERNAME")
+            if nm in other_lines and other_lines[nm] * main > 0:
+                h = _line_hsn(e)
+                if h:
+                    masters.line_hsn[nm] = h
+        for nm, amt in other_lines.items():
+            if abs(amt) < 0.005:
+                continue
+            hsn, rate = masters.ledger_gst(nm, vdate)
+            hsn = masters.line_hsn.get(nm) or hsn
+            item_rows.append([nm, hsn, "NA" if str(hsn).startswith("99") else "OTH", 0.0, rate, amt * main])
+        # discounts etc. (opposite sign) are spread over the other lines instead of becoming negative rows
+        pos = [r for r in item_rows if r[5] > 0]
+        tot_pos, net = sum(r[5] for r in pos), sum(r[5] for r in item_rows)
+        if pos and tot_pos and net > 0 and len(pos) < len(item_rows):
+            for r in pos:
+                r[5] = r[5] * net / tot_pos
+            item_rows = pos
+
+    # reverse charge with no tax on the bill: work out the tax from the rate (shown in remarks)
+    if rcm and not (d.igst or d.cgst or d.sgst) and d.taxable:
+        rates = [r[4] for r in item_rows if r[4]]
+        if rates:
+            tax = r2(sum(r[5] * (r[4] or 0) / 100 for r in item_rows))
+            inter = bool(d.gstin) and d.gstin[:2] != company_state
+            if inter:
+                d.igst = tax
+            else:
+                d.cgst = d.sgst = r2(tax / 2)
+            d.note = (d.note + f" (RCM tax worked out at {max(rates):g}%)").strip()
+        else:
+            d.warnings.append("Reverse charge: set the GST rate on the expense ledger to work out the tax")
 
     gst_amt = d.igst + d.cgst + d.sgst
     inferred = None
@@ -497,7 +613,9 @@ def voucher_to_doc(v, masters: TallyMasters, company_state: str):
 
 
 def vouchers_to_docs(roots, masters: TallyMasters, company_gstin: str, d_from=None, d_to=None,
-                     progress=None):
+                     progress=None, register=None):
+    """register (optional list) receives every sales invoice / credit note number, cancelled ones too
+    (GSTR-1 Table 13), and reverse-charge tax booked through journals without a party."""
     company_state = clean_gstin(company_gstin)[:2]
     out_docs, in_docs = [], []
     seen = 0
@@ -506,16 +624,49 @@ def vouchers_to_docs(roots, masters: TallyMasters, company_gstin: str, d_from=No
             seen += 1
             if progress and seen % 5000 == 0:
                 progress(f"  …{seen:,} vouchers read")
-            if _yes(_txt(v, "ISCANCELLED")) or _yes(_txt(v, "ISOPTIONAL")) or _yes(_txt(v, "ISDELETED")):
+            if _yes(_txt(v, "ISOPTIONAL")) or _yes(_txt(v, "ISDELETED")):
                 continue
             vd = parse_date(_txt(v, "DATE"))
             if d_from and vd and not (d_from <= vd <= d_to):
+                continue
+            cancelled = _yes(_txt(v, "ISCANCELLED"))
+            if register is not None:
+                base = masters.vtype_base(_txt(v, "VOUCHERTYPENAME") or v.get("VCHTYPE", ""))
+                if base in ("Sales", "Credit Note") and _txt(v, "VOUCHERNUMBER"):
+                    register.append({"kind": "INV" if base == "Sales" else "CN", "vno": _txt(v, "VOUCHERNUMBER"),
+                                     "date": vd, "cancelled": cancelled,
+                                     "vtype": _txt(v, "VOUCHERTYPENAME")})
+                elif base == "Journal" and not cancelled:
+                    adj = _rcm_adjustment(v, masters)
+                    if adj:
+                        register.append({"kind": "RCMADJ", "date": vd, "vno": _txt(v, "VOUCHERNUMBER"), **adj})
+            if cancelled:
                 continue
             doc = voucher_to_doc(v, masters, company_state)
             if doc is None or (not doc.taxable and not doc.tax):
                 continue
             (out_docs if doc.direction == "out" else in_docs).append(doc)
     return out_docs, in_docs
+
+
+def _rcm_adjustment(v, masters):
+    """A journal with GST both debited and credited and no supplier/customer: Tally's 'increase of tax
+    liability and input tax credit' entry for reverse charge. Returns the tax booked, or None."""
+    lines, _ = _ledger_lines(v)
+    if any(masters.ledger_under(n, "Sundry Creditors") or masters.ledger_under(n, "Sundry Debtors")
+           for n, _ in lines):
+        return None
+    dr = defaultdict(float)
+    has_cr = False
+    for name, amt in lines:
+        h = tax_head(name, masters.ledgers.get(name))
+        if h and amt < 0:
+            dr[h] += -amt
+        elif h and amt > 0:
+            has_cr = True
+    if not dr or not has_cr:
+        return None
+    return {h: r2(dr.get(h, 0.0)) for h in ("igst", "cgst", "sgst", "cess")}
 
 
 def _month_chunks(d_from, d_to):
@@ -544,7 +695,7 @@ def fetch_masters(client: TallyClient, company, cache_dir=None, progress=None):
 
 
 def fetch_months(client: TallyClient, company, company_gstin, months, masters=None, cache_dir=None,
-                 progress=None):
+                 progress=None, registers=None):
     """Fetch the given months [(y, m), ...] one at a time. Returns (masters, {(y, m): (out_docs, in_docs)}).
     progress(message, fraction_done_or_None)."""
     say = progress or (lambda m, f=None: None)
@@ -572,7 +723,10 @@ def fetch_months(client: TallyClient, company, company_gstin, months, masters=No
         except TallyError as e:
             raise TallyError(f"{e}\n\nTally's raw reply for {a:%b-%Y} is saved at:\n{raw_path or '(not saved)'}\n"
                              f"Send that file to support so the reader can be fixed.")
-        o, i = vouchers_to_docs([root], masters, company_gstin, a, b, progress)
+        reg = []
+        o, i = vouchers_to_docs([root], masters, company_gstin, a, b, progress, reg)
+        if registers is not None:
+            registers[(y, m)] = reg
         say(f"  {a:%b-%Y}: {len(o):,} sales docs, {len(i):,} purchase docs")
         result[(y, m)] = (o, i)
         done += 1
@@ -591,7 +745,7 @@ def fetch_from_tally(client: TallyClient, company, company_gstin, d_from, d_to, 
     return out_docs, in_docs
 
 
-def load_from_files(paths, company_gstin, d_from=None, d_to=None, progress=None):
+def load_from_files(paths, company_gstin, d_from=None, d_to=None, progress=None, register=None):
     """Load Tally XML exports (Day Book / masters, or files cached by fetch_from_tally)."""
     say = progress or (lambda m, f=None: None)
     roots = []
@@ -607,7 +761,7 @@ def load_from_files(paths, company_gstin, d_from=None, d_to=None, progress=None)
     for root in roots:
         masters.load(root)
     say("Converting vouchers…", len(paths) / (len(paths) + 1))
-    return vouchers_to_docs(with_vouchers, masters, company_gstin, d_from, d_to, progress)
+    return vouchers_to_docs(with_vouchers, masters, company_gstin, d_from, d_to, progress, register)
 
 
 def diagnose(client: TallyClient, company, company_gstin, day, progress=None):

@@ -242,8 +242,9 @@ def reconcile(books: List[Doc], portal: List[Doc], tol: float = 1.0) -> List[Rec
     # 4. leftovers
     for b in bdocs.values():
         rows.append(RecoRow(BOOKS_ONLY, b, None,
-                            "Not in portal – follow up with supplier / check period"
-                            if b.direction == "in" else "Not reported in GSTR-1"))
+                            ("Not in portal – follow up with supplier / check period"
+                             if b.direction == "in" else "Not reported in GSTR-1")
+                            + (f"; {b.note}" if b.note else "")))
     for p in pdocs.values():
         rows.append(RecoRow(PORTAL_ONLY, None, p,
                             _remarks(p, p, tol) or ("Not booked in Tally" if p.direction == "in"
