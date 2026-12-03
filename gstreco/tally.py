@@ -252,6 +252,7 @@ class TallyMasters:
 # ------------------------------------------------------------------ conversion
 _TAX_PATTERNS = [("igst", r"\bIGST\b|INTEGRATED"), ("cgst", r"\bCGST\b|CENTRAL\s*TAX"),
                  ("sgst", r"\bSGST\b|\bUTGST\b|STATE\s*TAX|UT\s*TAX"), ("cess", r"\bCESS\b")]
+_RCM = re.compile(r"\bRCM\b|REVERSE\s*CHARGE", re.I)
 _PARTY_GROUPS = ("Sundry Debtors", "Sundry Creditors", "Cash-in-Hand", "Bank Accounts")
 _BASE_MAP = {"Sales": ("out", "INV"), "Credit Note": ("out", "CN"),
              "Purchase": ("in", "INV"), "Debit Note": ("in", "DN")}
@@ -320,21 +321,30 @@ def _journal_kind(lines, masters: TallyMasters):
     Journals without GST (depreciation, provisions, TDS only, set-offs) are ignored."""
     parties = defaultdict(float)
     kinds = {}
-    tax = 0.0
+    tax = tax_dr = tax_cr = 0.0
     for name, amt in lines:
         info = masters.ledgers.get(name)
         if tax_head(name, info):
             tax += amt
+            if amt < 0:
+                tax_dr += amt
+            else:
+                tax_cr += amt
         elif masters.ledger_under(name, "Sundry Creditors"):
             parties[name] += amt
             kinds[name] = "in"
         elif masters.ledger_under(name, "Sundry Debtors"):
             parties[name] += amt
             kinds[name] = "out"
-    if not parties or abs(tax) < 0.01:
+    if not parties:
         return None
     party = max(parties, key=lambda k: abs(parties[k]))
     direction = kinds[party]
+    if abs(tax) < 0.01:
+        # input GST debited and RCM liability credited in the same journal: a reverse-charge purchase
+        if direction == "in" and tax_dr < -0.01 and tax_cr > 0.01:
+            return direction, "INV", party, len(parties) > 1
+        return None
     if direction == "in":
         dtype = "INV" if tax < 0 else "DN"
     else:
@@ -371,6 +381,12 @@ def voucher_to_doc(v, masters: TallyMasters, company_state: str):
         return None
     vdate = parse_date(_txt(v, "DATE"))
 
+    # reverse charge: GST both debited (input credit) and credited (RCM payable), or an RCM-named ledger
+    tax_amts = [amt for name, amt in lines if tax_head(name, masters.ledgers.get(name))]
+    rcm = direction == "in" and dtype == "INV" and (
+        (any(a < -0.01 for a in tax_amts) and any(a > 0.01 for a in tax_amts))
+        or any(_RCM.search(name) for name, _ in lines))
+
     heads = defaultdict(float)
     other = party_amt = 0.0
     for name, amt in lines:
@@ -380,6 +396,8 @@ def voucher_to_doc(v, masters: TallyMasters, company_state: str):
         info = masters.ledgers.get(name)
         h = tax_head(name, info)
         if h:
+            if rcm and amt > 0:
+                continue                   # the RCM payable side; ITC = the debited side
             heads[h] += amt
         elif re.search(r"ROUND", name, re.I):
             continue
@@ -393,7 +411,7 @@ def voucher_to_doc(v, masters: TallyMasters, company_state: str):
             other += amt
 
     d = Doc(source="books", direction=direction, doc_type=dtype, voucher_type=vtname,
-            voucher_no=_txt(v, "VOUCHERNUMBER"), party=party)
+            voucher_no=_txt(v, "VOUCHERNUMBER"), party=party, rcm=rcm)
     d.taxable = r2(abs(other))
     d.igst, d.cgst, d.sgst, d.cess = (r2(abs(heads[h])) for h in ("igst", "cgst", "sgst", "cess"))
     d.total = r2(abs(party_amt)) if party_amt else r2(d.taxable + d.tax)
@@ -410,8 +428,10 @@ def voucher_to_doc(v, masters: TallyMasters, company_state: str):
             d.warnings.append("Supplier invoice no. (Reference / bill ref) blank – voucher no. used")
     else:
         d.inv_no, d.inv_date = (ref if journal and ref else d.voucher_no), vdate
+    if rcm:
+        d.note = (d.note + " Reverse charge").strip()
     if journal:
-        d.note = "Recorded as Journal"
+        d.note = ("Recorded as Journal " + d.note).strip()
         if many_parties:
             d.warnings.append("Journal has more than one party – check it was split correctly")
     d.pos = (state_code(_txt(v, "PLACEOFSUPPLY")) or (d.gstin[:2] if d.gstin else "")

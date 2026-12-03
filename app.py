@@ -11,6 +11,7 @@ import tempfile
 if "--selfcheck" in sys.argv:                       # must happen before gstreco.config is imported
     os.environ.setdefault("GSTRECONX_HOME", tempfile.mkdtemp(prefix="gstreconx_selfcheck_"))
 
+import json  # noqa: E402
 import queue  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
@@ -295,6 +296,7 @@ class App(tk.Tk):
         self.purchase_rows, self.sales_rows, self.b2cs_rows, self.rows3b = [], [], [], []
         self.ran = set()                    # which analyses the user has run: 'purchase', 'sales', '3b'
         self.gstr1_files = []
+        self.ticks = {}                     # purchase-reco row key -> claim in GSTR-3B
 
     # ------------------------------------------------------------------ style
     def _styles(self):
@@ -880,6 +882,7 @@ class App(tk.Tk):
         self.txt_r1warn.delete("1.0", "end")
         self.lbl_stale.configure(text="")
         self.lbl_itc.configure(text="")
+        self.lbl_claim.configure(text="")
 
     # ================================================================== page 1: Tally data
     def _page_tally(self, page):
@@ -1285,9 +1288,101 @@ class App(tk.Tk):
         self.lbl_itc.pack(side="right")
         self.kpi_p = {}
         self._reco_kpis(page, self.kpi_p, self._kpi_filter_p)
-        f, self.tv_p = make_tree(page, self.RECO_COLS, self.RECO_W)
+        tick = tk.Frame(page, bg=C["bg"])
+        tick.pack(fill="x", pady=(0, 6))
+        tk.Label(tick, text="Claim in GSTR-3B:", bg=C["bg"], fg=C["text"], font=(FONT, 9, "bold")).pack(side="left")
+        ttk.Button(tick, text="☑ Tick matched", style="Link.TButton",
+                   command=lambda: self._tick_bulk("matched")).pack(side="left", padx=(6, 0))
+        ttk.Button(tick, text="☑ Tick all shown", style="Link.TButton",
+                   command=lambda: self._tick_bulk("shown", True)).pack(side="left")
+        ttk.Button(tick, text="☐ Untick all shown", style="Link.TButton",
+                   command=lambda: self._tick_bulk("shown", False)).pack(side="left")
+        tk.Label(tick, text="Click the box in the first column (or press Space) to tick or untick a bill.",
+                 bg=C["bg"], fg=C["muted"], font=(FONT, 8)).pack(side="left", padx=12)
+        self.lbl_claim = tk.Label(tick, text="", bg=C["bg"], fg=C["green"], font=(FONT, 10, "bold"))
+        self.lbl_claim.pack(side="right")
+        f, self.tv_p = make_tree(page, ["Claim"] + self.RECO_COLS, [56] + self.RECO_W)
+        self.tv_p.column("Claim", anchor="center")
         f.pack(fill="both", expand=True)
-        self.tv_p.bind("<Double-1>", lambda e: self._detail(self.tv_p, self.purchase_rows))
+        self.tv_p.bind("<Double-1>", self._p_double)
+        self.tv_p.bind("<Button-1>", self._p_click, add="+")
+        self.tv_p.bind("<space>", lambda e: self._toggle_selected())
+        self.ticks = {}
+
+    # ---------- claim ticks (which bills go into GSTR-3B)
+    def _ticks_path(self):
+        return os.path.join(self.out_dir(), "claim_ticks.json")
+
+    def _default_tick(self, r):
+        return r.status in (reco.MATCHED, reco.PROBABLE) and not (r.portal and r.portal.itc_avail == "N")
+
+    def _load_ticks(self):
+        saved = {}
+        try:
+            with open(self._ticks_path(), encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            pass
+        self.ticks = {r.key: bool(saved.get(r.key, self._default_tick(r))) for r in self.purchase_rows}
+
+    def _save_ticks(self):
+        try:
+            with open(self._ticks_path(), "w", encoding="utf-8") as f:
+                json.dump(self.ticks, f)
+        except OSError as e:
+            self.log(f"Could not save ticks: {e}")
+
+    def claimed_rows(self):
+        return [r for r in self.purchase_rows if self.ticks.get(r.key)]
+
+    def _claim_summary(self):
+        rows = self.claimed_rows()
+        tax = sum(r.claim_doc.sign * r.claim_doc.tax for r in rows)
+        self.lbl_claim.configure(text=f"Claiming {len(rows):,} of {len(self.purchase_rows):,} bills · ITC "
+                                      f"{short_money(tax)}" if self.purchase_rows else "")
+
+    def _ticks_changed(self):
+        self._save_ticks()
+        self._claim_summary()
+        if "3b" in self.ran:
+            self.run_3b(quiet=True)
+
+    def _p_click(self, e):
+        if self.tv_p.identify_region(e.x, e.y) == "cell" and self.tv_p.identify_column(e.x) == "#1":
+            iid = self.tv_p.identify_row(e.y)
+            if iid:
+                self._toggle(iid)
+                return "break"
+        return None
+
+    def _p_double(self, e):
+        if self.tv_p.identify_column(e.x) == "#1":
+            return "break"
+        self._detail(self.tv_p, self.purchase_rows)
+        return None
+
+    def _toggle(self, iid):
+        r = self.purchase_rows[int(iid)]
+        self.ticks[r.key] = not self.ticks.get(r.key)
+        self.tv_p.set(iid, "Claim", "☑" if self.ticks[r.key] else "☐")
+        self._ticks_changed()
+
+    def _toggle_selected(self):
+        for iid in self.tv_p.selection():
+            self._toggle(iid)
+        return "break"
+
+    def _tick_bulk(self, mode, value=True):
+        if not self.purchase_rows:
+            return
+        if mode == "matched":
+            for r in self.purchase_rows:
+                self.ticks[r.key] = self._default_tick(r)
+        else:
+            for iid in self.tv_p.get_children():
+                self.ticks[self.purchase_rows[int(iid)].key] = value
+        self._refill_purchase()
+        self._ticks_changed()
 
     def _debounce(self, key, fn, ms=300):
         attr = f"_deb_{key}"
@@ -1303,12 +1398,14 @@ class App(tk.Tk):
         flt = self.v_pfilter.get()
         for s_, w in self.kpi_p.items():
             w.set_active(s_ == flt)
-        self._fill_reco(self.tv_p, self.purchase_rows, flt, self.v_psearch.get())
+        self._fill_reco(self.tv_p, self.purchase_rows, flt, self.v_psearch.get(), ticks=self.ticks)
 
     def run_purchase(self, quiet=False):
         if not self.books_in or not self.p2b:
             if quiet:                       # data for these months not loaded (yet): clear the old result
                 self.purchase_rows = []
+                self.ticks = {}
+                self._claim_summary()
                 self._kpi_fill(self.kpi_p, [])
                 self.lbl_itc.configure(text="")
                 self._refill_purchase()
@@ -1318,6 +1415,8 @@ class App(tk.Tk):
             return self.info("Download or add GSTR-2B for these months first (page 2).")
         self.ran.add("purchase")
         self.purchase_rows = reco.reconcile(self.books_in, self.p2b, float(self.s["tolerance"]))
+        self._load_ticks()
+        self._claim_summary()
         self._kpi_fill(self.kpi_p, self.purchase_rows)
         risk = sum(r.books.tax for r in self.purchase_rows if r.status == reco.BOOKS_ONLY and r.books) + \
             sum(max(0.0, r.diff("tax")) for r in self.purchase_rows if r.status == reco.MISMATCH)
@@ -1337,7 +1436,7 @@ class App(tk.Tk):
             else:
                 w.set("0" if rows else "–", "")
 
-    def _fill_reco(self, tv, rows, flt="All", search=""):
+    def _fill_reco(self, tv, rows, flt="All", search="", ticks=None):
         tv.delete(*tv.get_children())
         q = search.strip().lower()
         shown = total = 0
@@ -1356,7 +1455,8 @@ class App(tk.Tk):
             if shown >= MAX_SCREEN_ROWS:
                 continue
             shown += 1
-            tv.insert("", "end", iid=str(i), tags=(r.status,), values=[
+            lead = [] if ticks is None else ["☑" if ticks.get(r.key) else "☐"]
+            tv.insert("", "end", iid=str(i), tags=(r.status,), values=lead + [
                 r.status, r.party, r.gstin, (b or p).doc_type, b.inv_no if b else "",
                 fmt_date(b.inv_date) if b else "", p.inv_no if p else "", fmt_date(p.inv_date) if p else "",
                 money(b.taxable) if b else "", money(p.taxable) if p else "", money(r.diff("taxable")),
@@ -1377,7 +1477,9 @@ class App(tk.Tk):
         rows = self.purchase_rows
         title = (f"Purchase register vs GSTR-2B – {self.client['name']} ({self.gstin()}) – {period_label(*a)}"
                  + ("" if a == b else f" to {period_label(*b)}"))
-        self.run_bg("Writing Excel", lambda pr: report.write_reco(p, rows, title, portal_label="2B"), self._opened)
+        claim = {r.key for r in self.claimed_rows()}
+        self.run_bg("Writing Excel", lambda pr: report.write_reco(p, rows, title, portal_label="2B", claim=claim),
+                    self._opened)
 
     # ================================================================== page 4: sales
     def _page_sales(self, page):
@@ -1494,8 +1596,8 @@ class App(tk.Tk):
 
     # ================================================================== page 5: 3B
     def _page_3b(self, page):
-        self._page_head(page, "GSTR-3B working", "Built from books (page 1), GSTR-2B (page 2) and the purchase "
-                                                 "reconciliation (page 3) if you ran it.")
+        self._page_head(page, "GSTR-3B working", "Built from books (page 1) and GSTR-2B (page 2). After the purchase "
+                                                 "reconciliation (page 3), ITC counts only the bills you ticked there.")
         tb = self._toolbar(page)
         ttk.Button(tb, text="▶  Compute GSTR-3B", style="Primary.TButton", command=self.run_3b).pack(side="left")
         ttk.Button(tb, text="⬇  Export to Excel", command=self.export_3b).pack(side="left", padx=8)
@@ -1512,7 +1614,7 @@ class App(tk.Tk):
             return self.info("Load Tally data and GSTR-2B first.")
         self.ran.add("3b")
         self.rows3b = gstr3b.compute_3b(self.books_out, self.books_in, self.p2b, self.purchase_rows or None,
-                                        self.gstin())
+                                        self.gstin(), self.claimed_rows() if self.purchase_rows else None)
         tv = self.tv_3b
         tv.delete(*tv.get_children())
         for n, (sec, label, v) in enumerate(self.rows3b):
@@ -2058,6 +2160,18 @@ def run_selfcheck(shot_dir):
         app.show_page("3b")
         app.run_3b()
         assert app.rows3b, "3B produced no rows"
+        itc = lambda: next(v for sec, _, v in app.rows3b if sec == "4(A)(5)")
+        full = itc()["cgst"]
+        app.show_page("purchase")
+        app.v_pfilter.set("All")
+        app._refill_purchase()
+        for k in app.ticks:
+            app.ticks[k] = False
+        app._ticks_changed()
+        assert itc()["cgst"] == 0, "unticked bills must not reach GSTR-3B"
+        app._tick_bulk("matched")
+        assert itc()["cgst"] == full, "re-ticking must restore ITC"
+        app.show_page("3b")
         shot("5-gstr3b")
         if secret.available():          # real Windows password encryption round-trip
             assert secret.unprotect(secret.protect("pässwörd-123")) == "pässwörd-123", "DPAPI round-trip failed"

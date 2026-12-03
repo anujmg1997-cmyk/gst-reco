@@ -44,7 +44,7 @@ def reco_row_values(r):
             g(b, "voucher_no"), g(p, "itc_avail")]
 
 
-def write_reco(path, rows, title, b2cs_rows=None, portal_label="Portal"):
+def write_reco(path, rows, title, b2cs_rows=None, portal_label="Portal", claim=None):
     wb = Workbook()
     ws = wb.active
     ws.title = "Summary"
@@ -67,9 +67,10 @@ def write_reco(path, rows, title, b2cs_rows=None, portal_label="Portal"):
     _widths(ws, [22, 10, 16, 16, 16, 16])
 
     ds = wb.create_sheet("Details")
-    _header(ds, 1, RECO_COLS)
+    cols = RECO_COLS + (["Claim in 3B"] if claim is not None else [])
+    _header(ds, 1, cols)
     for i, r in enumerate(rows, start=2):
-        vals = reco_row_values(r)
+        vals = reco_row_values(r) + (["Yes" if r.key in claim else "No"] if claim is not None else [])
         fill = PatternFill("solid", fgColor=FILLS.get(r.status, "FFFFFF"))
         for c, v in enumerate(vals, start=1):
             cell = ds.cell(row=i, column=c, value=v)
@@ -78,7 +79,7 @@ def write_reco(path, rows, title, b2cs_rows=None, portal_label="Portal"):
             if c == 1:
                 cell.fill = fill
     ds.freeze_panes = "C2"
-    ds.auto_filter.ref = f"A1:{get_column_letter(len(RECO_COLS))}{max(2, len(rows) + 1)}"
+    ds.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{max(2, len(rows) + 1)}"
     _widths(ds, [18, 48, 18, 30, 6, 16, 11, 16, 11] + [13] * 14 + [14, 8])
 
     if b2cs_rows:

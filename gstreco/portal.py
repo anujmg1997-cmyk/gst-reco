@@ -425,27 +425,45 @@ class PortalWorker(threading.Thread):
         raise PortalError("No GSTR-2B file received. 2B may not be generated yet for this period – a screenshot "
                           "of the page was saved in the client's Portal files\\_debug folder.")
 
+    _R1_CARD = r"GSTR\s*-?\s*1(?![0-9A-Za-z])"
+
+    def _open_r1_offline(self, y, m, tab_re, tab_key):
+        searched = self._dashboard(y, m)
+        tile = (self._click_text(r"prepare\s+offline", self._R1_CARD, 15 if searched else 4)
+                or self._click("gstr1_prepare_offline", 3000))
+        tab = tile and (self._click_text(tab_re, None, 10) or self._click(tab_key, 3000))
+        return bool(tab)
+
     def _upload_gstr1(self, path, y, m):
-        self._dashboard(y, m)
-        page = self._active_page()
-        step = self._click("gstr1_prepare_offline", 10000) and self._click("offline_upload_tab")
-        if step:
-            for sel in self.sel["file_input"]:
+        if self._open_r1_offline(y, m, r"^\s*upload\s*$", "offline_upload_tab"):
+            page = self._active_page()
+            for frame in [page.main_frame] + [f for f in page.frames if f != page.main_frame]:
                 try:
-                    page.locator(sel).first.set_input_files(path, timeout=8000)
-                    self.log(f"Uploaded {os.path.basename(path)}. The portal validates it in a few minutes – "
-                             f"check 'Upload history' for errors, then review in GSTR-1 and file with DSC/EVC.")
+                    inp = frame.locator("input[type=file]")
+                    if inp.count() == 0:
+                        continue
+                    inp.first.set_input_files(path, timeout=8000)
+                    self._pump(2000)
+                    # some layouts need an explicit Upload click after choosing the file
+                    self._click_text(r"^\s*upload\s*$", None, 2)
+                    self._pump(6000)
+                    self._debug(f"gstr1-upload-result-{m:02d}{y}")
+                    self.log(f"Uploaded {os.path.basename(path)}. The portal now validates it (a few minutes). Check "
+                             f"'Upload history' on the same page: Processed = done; 'Processed with error' = "
+                             f"download the error report there. Then review GSTR-1 and file with DSC/EVC yourself.")
                     return True
                 except Exception:  # noqa: BLE001
                     continue
-        self.log(f"Could not attach the file automatically. In the browser open GSTR-1 > PREPARE OFFLINE > "
-                 f"Upload and choose: {path}")
+        self._debug(f"gstr1-upload-{m:02d}{y}")
+        self.log(f"Could not attach the file automatically. In the browser open GSTR-1 › PREPARE OFFLINE › Upload "
+                 f"and choose: {path}")
         return False
 
     def _download_gstr1(self, y, m):
-        self._dashboard(y, m)
-        step = self._click("gstr1_prepare_offline", 10000) and self._click("offline_download_tab") \
-            and self._click("gstr1_generate_json", 10000)
+        step = self._open_r1_offline(y, m, r"^\s*download\s*$", "offline_download_tab") and (
+            self._click_text(r"generate\s+(json\s+)?file", None, 10) or self._click("gstr1_generate_json", 3000))
+        if not step:
+            self._debug(f"gstr1-download-{m:02d}{y}")
         if step:
             self.log("GSTR-1 file requested. The portal can take up to ~20 minutes to prepare it; when the "
                      "download link appears, click it in the browser – the app will capture it.")

@@ -1,6 +1,7 @@
 """Matching engine: books vs portal documents (GSTR-2B for purchases, GSTR-1 for sales)."""
 import copy
 import difflib
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date
@@ -41,6 +42,22 @@ class RecoRow:
         return (self.books.party if self.books and self.books.party else
                 (self.portal.party if self.portal else ""))
 
+    @property
+    def key(self):
+        """Stable id of the pairing, used to remember the user's ticks across re-runs."""
+        d = self.books or self.portal
+        return "|".join([d.gstin, _cls(d), norm_inv(self.books.inv_no) if self.books else "",
+                         norm_inv(self.portal.inv_no) if self.portal else ""])
+
+    @property
+    def rcm(self):
+        return bool((self.portal and self.portal.rcm) or (self.books and self.books.rcm))
+
+    @property
+    def claim_doc(self):
+        """Figures used when the row is ticked for GSTR-3B: the 2B document when there is one."""
+        return self.portal or self.books
+
 
 def _cls(d: Doc):
     return "NOTE" if d.is_note else "INV"
@@ -66,7 +83,28 @@ def _combine(docs: List[Doc]) -> Doc:
 
 
 def _amounts_close(a: Doc, b: Doc, tol):
-    return abs(a.taxable - b.taxable) <= tol and abs(a.tax - b.tax) <= tol
+    if abs(a.taxable - b.taxable) > tol:
+        return False
+    if (a.rcm or b.rcm) and (a.tax <= tol or b.tax <= tol):
+        return True       # reverse charge: books often carry no tax on the bill itself
+    return abs(a.tax - b.tax) <= tol
+
+
+_NAME_NOISE = re.compile(r"\b(pvt|private|ltd|limited|llp|the|and|co|company|india|m/s|ms)\b|[^a-z0-9 ]")
+
+
+def _name_sim(a: str, b: str) -> float:
+    na = " ".join(_NAME_NOISE.sub(" ", (a or "").lower().replace("&", " and ")).split())
+    nb = " ".join(_NAME_NOISE.sub(" ", (b or "").lower().replace("&", " and ")).split())
+    if not na or not nb:
+        return 0.0
+    return difflib.SequenceMatcher(None, na, nb).ratio()
+
+
+def _days(a: Doc, b: Doc):
+    if a.inv_date and b.inv_date:
+        return abs((a.inv_date - b.inv_date).days)
+    return 15
 
 
 def _remarks(b: Doc, p: Doc, tol):
@@ -136,6 +174,26 @@ def reconcile(books: List[Doc], portal: List[Doc], tol: float = 1.0) -> List[Rec
             rest = _remarks(b, p, tol)
             rows.append(RecoRow(PROBABLE, b, p, rm + ("; " + rest if rest else "")))
 
+    # 2b. same GSTIN and amounts, invoice numbers unrelated (e.g. voucher no. booked instead of the
+    #     supplier's number): pair the closest dates within a month
+    by_gstin = defaultdict(list)
+    for k, p in pdocs.items():
+        by_gstin[p.gstin].append(k)
+    cands = []
+    for bk, b in bdocs.items():
+        for pk in by_gstin.get(b.gstin, []) if b.gstin else []:
+            p = pdocs[pk]
+            days = _days(b, p)
+            if _cls(b) == _cls(p) and days <= 31 and _amounts_close(b, p, tol):
+                cands.append((days, -_similarity(b.inv_no, p.inv_no), bk, pk))
+    for _, _, bk, pk in sorted(cands):
+        if bk in bdocs and pk in pdocs:
+            b, p = bdocs.pop(bk), pdocs.pop(pk)
+            rm = (f"Same GSTIN, amount and {'date' if _days(b, p) == 0 else 'month'} – invoice no. differs "
+                  f"(books '{b.inv_no}', portal '{p.inv_no}')")
+            rest = _remarks(b, p, tol)
+            rows.append(RecoRow(PROBABLE, b, p, rm + ("; " + rest if rest else "")))
+
     # 3. same invoice no. + amounts, different GSTIN (wrong GSTIN in books / supplier filed wrong)
     by_inv = defaultdict(list)
     for k, p in pdocs.items():
@@ -149,6 +207,37 @@ def reconcile(books: List[Doc], portal: List[Doc], tol: float = 1.0) -> List[Rec
                 rows.append(RecoRow(GSTIN_MISMATCH, b, p,
                                     f"GSTIN books {b.gstin or '(blank)'} vs portal {p.gstin}"))
                 break
+
+    # 3b. GSTIN blank (or wrong) in books: same party name and amounts
+    cands = []
+    for bk, b in bdocs.items():
+        if b.gstin and b.gstin in by_gstin:
+            continue
+        for pk, p in pdocs.items():
+            if _cls(b) != _cls(p) or not _amounts_close(b, p, tol) or _days(b, p) > 31:
+                continue
+            ns = _name_sim(b.party, p.party)
+            if ns >= 0.6:
+                cands.append((-ns, _days(b, p), bk, pk))
+    for _, _, bk, pk in sorted(cands):
+        if bk in bdocs and pk in pdocs:
+            b, p = bdocs.pop(bk), pdocs.pop(pk)
+            why = "GSTIN blank in books" if not b.gstin else f"GSTIN books {b.gstin} vs portal {p.gstin}"
+            rows.append(RecoRow(GSTIN_MISMATCH, b, p, f"{why} – matched on party name and amount"))
+
+    # 3c. one bill left per supplier on each side, within a month: pair them so the difference shows
+    left_b, left_p = defaultdict(list), defaultdict(list)
+    for bk, b in bdocs.items():
+        left_b[(b.gstin, _cls(b))].append(bk)
+    for pk, p in pdocs.items():
+        left_p[(p.gstin, _cls(p))].append(pk)
+    for g, bks in left_b.items():
+        pks = left_p.get(g, [])
+        if g[0] and len(bks) == 1 and len(pks) == 1 and _days(bdocs[bks[0]], pdocs[pks[0]]) <= 31:
+            b, p = bdocs.pop(bks[0]), pdocs.pop(pks[0])
+            rm = f"Only bill of this supplier on both sides – invoice no. differs (books '{b.inv_no}', portal '{p.inv_no}')"
+            rest = _remarks(b, p, tol)
+            rows.append(RecoRow(MISMATCH, b, p, rm + ("; " + rest if rest else "")))
 
     # 4. leftovers
     for b in bdocs.values():
