@@ -37,9 +37,9 @@ DOC_NATURE = {"INV": 1, "CN": 5}     # GSTR-1 Table 13: 1 = invoices for outward
 def _series_key(vno):
     """'S/001/26-27' -> ('S/#/26-27', 1, '001'): the voucher number with its running serial replaced by #."""
     import re as _re
-    fy = _re.compile(r"(20)?\d{2}[-/](20)?\d{2}")
-    masked = fy.sub(lambda m: "\x00" * len(m.group(0)), vno)
-    runs = [m for m in _re.finditer(r"\d+", masked)]
+    from .normalize import mask_fy
+    masked = mask_fy(vno, "\x00")
+    runs = [m for m in _re.finditer(r"\d+", masked)] or [m for m in _re.finditer(r"\d+", vno)]
     if not runs:
         return None
     m = runs[-1]

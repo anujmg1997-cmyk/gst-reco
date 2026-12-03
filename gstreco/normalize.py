@@ -73,13 +73,33 @@ def norm_inv(s) -> str:
     return re.sub(r"(?<![0-9])0+(?=[0-9])", "", s)
 
 
-_FY_PAT = re.compile(r"(20)?\d{2}[-/](20)?\d{2}")
+_FY_CAND = re.compile(r"(?=(?<!\d)((?:20)?(\d{2}))[-/]((?:20)?(\d{2}))(?!\d))")
+
+
+def fy_spans(s):
+    """Spans of financial-year tags such as 26-27, 2026-27, 2026-2027 (second year = first + 1).
+    'BLR/21/26-27' -> only the '26-27' part (21/26 is not a year pair)."""
+    out = []
+    # right to left: in 'BLR/25/26-27' the year tag is '26-27', not '25/26'
+    for m in reversed(list(_FY_CAND.finditer(s))):
+        if int(m.group(4)) == (int(m.group(2)) + 1) % 100:
+            start, end = m.start(1), m.end(3)
+            if not out or end <= out[0][0]:
+                out.insert(0, (start, end))
+    return out
+
+
+def mask_fy(s, fill=" "):
+    s = str(s or "")
+    for a, b in reversed(fy_spans(s)):
+        s = s[:a] + fill * (b - a) + s[b:]
+    return s
 
 
 def digit_core(s) -> str:
     """Main serial number of an invoice, ignoring financial-year tags like 26-27 / 2026-27."""
-    s = _FY_PAT.sub(" ", str(s or ""))
-    runs = [r.lstrip("0") or "0" for r in re.findall(r"\d+", s)]
+    masked = mask_fy(s)
+    runs = [r.lstrip("0") or "0" for r in (re.findall(r"\d+", masked) or re.findall(r"\d+", str(s or "")))]
     return max(runs, key=len) if runs else ""
 
 

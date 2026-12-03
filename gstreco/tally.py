@@ -409,6 +409,16 @@ def _journal_kind(lines, masters: TallyMasters):
             parties[name] += amt
             kinds[name] = "out"
     if not parties:
+        rcm_cr = [n for n, a in lines if a > 0 and _RCM.search(n)]
+        expense = [n for n, a in lines if a < 0 and not tax_head(n, masters.ledgers.get(n)) and not _RCM.search(n)]
+        if tax_dr < -0.01 and (rcm_cr or tax_cr > 0.01) and expense:
+            # pick the payable ledger as the 'party' (largest credit that is not tax, RCM or TDS)
+            cands = [(a, n) for n, a in lines if a > 0 and not _RCM.search(n)
+                     and not tax_head(n, masters.ledgers.get(n))
+                     and not masters.ledger_under(n, "Duties & Taxes")
+                     and (masters.ledgers.get(n) or {}).get("tax_type", "").upper() not in ("TDS", "TCS")]
+            payee = max(cands)[1] if cands else ""
+            return "in", "INV", payee, False
         return None
     party = max(parties, key=lambda k: abs(parties[k]))
     direction = kinds[party]
@@ -466,12 +476,17 @@ def voucher_to_doc(v, masters: TallyMasters, company_state: str):
     heads = defaultdict(float)
     other = party_amt = 0.0
     other_lines = defaultdict(float)      # income/expense ledger -> amount (for HSN of accounting invoices)
+    # in a journal the value is on the same side as the GST: debit (negative) for purchases and credit notes
+    side = -1 if (direction, dtype) in (("in", "INV"), ("out", "CN")) else 1
     for name, amt in lines:
         if name == party:
             party_amt += amt
             continue
         info = masters.ledgers.get(name)
         h = tax_head(name, info)
+        if journal and not h and (amt * side <= 0 or _RCM.search(name)
+                                  or (info or {}).get("tax_type", "").upper() in ("TDS", "TCS")):
+            continue                       # payables, RCM liability, TDS: not part of the value
         if h:
             if rcm and amt > 0:
                 continue                   # the RCM payable side; ITC = the debited side
@@ -607,6 +622,9 @@ def voucher_to_doc(v, masters: TallyMasters, company_state: str):
             d.warnings.append("Inter-state supply but CGST/SGST charged")
         if not inter and d.igst:
             d.warnings.append("Intra-state supply but IGST charged")
+    if abs(d.cgst - d.sgst) > 1 and (d.cgst or d.sgst):
+        d.warnings.append(f"CGST {d.cgst:,.2f} and SGST {d.sgst:,.2f} differ – a tax line probably uses the wrong "
+                          f"ledger in Tally (e.g. CGST ledger twice)")
     if direction == "out" and d.taxable and not gst_amt:
         d.warnings.append("No GST charged (nil/exempt/export?)")
     return d

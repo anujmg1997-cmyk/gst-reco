@@ -53,7 +53,7 @@ def compute_3b(out_docs, in_books, portal_2b, purchase_rows=None, company_gstin=
         c_other = [r.claim_doc for r in claimed if not r.rcm]
         itc_rcm = {**_sum(c_rcm), "taxable": 0.0}
         itc_other = _sum(c_other)
-        not_in_2b = sum(1 for r in claimed if not r.portal)
+        not_in_2b = sum(1 for r in claimed if not r.portal and not r.rcm)
         blocked = sum(1 for r in claimed if r.portal and r.portal.itc_avail == "N")
         rows.append(("4(A)(3)", f"ITC – reverse charge, ticked bills ({len(c_rcm)})", itc_rcm))
         warn = []

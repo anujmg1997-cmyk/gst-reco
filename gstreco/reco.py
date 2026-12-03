@@ -117,6 +117,9 @@ def _remarks(b: Doc, p: Doc, tol):
         r.append(f"Tax diff {r2(b.tax - p.tax):,.2f}")
     if abs(b.tax - p.tax) <= tol and (abs(b.igst - p.igst) > tol):
         r.append("Tax head differs (IGST vs CGST/SGST)")
+    elif abs(b.tax - p.tax) <= tol and (abs(b.cgst - p.cgst) > tol or abs(b.sgst - p.sgst) > tol):
+        r.append(f"CGST/SGST split differs (books CGST {b.cgst:,.2f} / SGST {b.sgst:,.2f}) – check the tax "
+                 f"ledgers in Tally")
     if p.itc_avail == "N":
         r.append(f"ITC not available per 2B{(' – ' + p.itc_reason) if p.itc_reason else ''}")
     if p.rcm:

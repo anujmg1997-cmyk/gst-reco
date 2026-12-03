@@ -1324,7 +1324,10 @@ class App(tk.Tk):
         return os.path.join(self.out_dir(), "claim_ticks.json")
 
     def _default_tick(self, r):
-        return r.status in (reco.MATCHED, reco.PROBABLE) and not (r.portal and r.portal.itc_avail == "N")
+        if r.rcm and r.books and not r.portal and not r.gstin:
+            return True        # RCM from an unregistered supplier: ITC does not depend on GSTR-2B
+        return (r.status in (reco.MATCHED, reco.PROBABLE, reco.GSTIN_MISMATCH)
+                and not (r.portal and r.portal.itc_avail == "N"))
 
     def _load_ticks(self):
         saved = {}
