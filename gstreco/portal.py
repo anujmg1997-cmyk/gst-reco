@@ -66,9 +66,9 @@ class PortalWorker(threading.Thread):
         try:
             with sync_playwright() as pw:
                 self.ctx = self._launch(pw)
-                self.ctx.on("page", self._hook)
                 for p in self.ctx.pages:
                     self._hook(p)
+                self.ctx.on("page", self._new_page)
                 self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
                 self.ready.set()
                 while True:
@@ -111,6 +111,11 @@ class PortalWorker(threading.Thread):
 
     def _hook(self, page):
         page.on("download", lambda d: self.pending.append(d))
+
+    def _new_page(self, page):
+        """The portal opens some screens (e.g. GSTR-2B) in a new tab: follow it."""
+        self._hook(page)
+        self.page = page
 
     def _active_page(self):
         pages = [p for p in self.ctx.pages if not p.is_closed()]
@@ -170,19 +175,86 @@ class PortalWorker(threading.Thread):
 
     def _select(self, key, pattern):
         page = self._active_page()
-        for sel in self.sel.get(key, []):
+        for sel in self.sel.get(key, []) + ["select"]:
             try:
-                loc = page.locator(sel).first
-                loc.wait_for(state="visible", timeout=5000)
-                labels = [t.strip() for t in loc.locator("option").all_inner_texts()]
-                match = next((t for t in labels if re.search(pattern, t, re.I)), None)
-                if match:
-                    loc.select_option(label=match)
-                    page.wait_for_timeout(1200)
-                    return True
+                locs = page.locator(sel)
+                for i in range(min(locs.count(), 8)):
+                    loc = locs.nth(i)
+                    if not loc.is_visible():
+                        continue
+                    labels = [t.strip() for t in loc.locator("option").all_inner_texts()]
+                    match = next((t for t in labels if re.search(pattern, t, re.I)), None)
+                    if match:
+                        loc.select_option(label=match)
+                        page.wait_for_timeout(1200)
+                        return True
             except Exception:  # noqa: BLE001
                 continue
         return False
+
+    _FIND_JS = """([cardRe, btnRe]) => {
+      const br = new RegExp(btnRe, 'i'), cr = cardRe ? new RegExp(cardRe, 'i') : null;
+      const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+      const label = e => (e.innerText || e.value || e.getAttribute('title') || '').trim();
+      document.querySelectorAll('[data-gstrx]').forEach(e => e.removeAttribute('data-gstrx'));
+      const cands = [...document.querySelectorAll('button, a, input[type=button], input[type=submit]')]
+        .filter(e => vis(e) && br.test(label(e)));
+      let best = null, bestLen = Infinity;
+      for (const b of cands) {
+        if (!cr) { best = b; break; }
+        let el = b;
+        for (let i = 0; i < 10 && el; i++) {
+          el = el.parentElement;
+          if (!el) break;
+          const t = el.innerText || '';
+          if (cr.test(t)) { if (t.length < bestLen) { best = b; bestLen = t.length; } break; }
+        }
+      }
+      if (best) { best.setAttribute('data-gstrx', '1'); return label(best).slice(0, 80); }
+      return null;
+    }"""
+
+    def _click_text(self, button_re, card_re=None, timeout_s=10):
+        """Click a visible button/link whose text matches button_re; with card_re, the one inside the
+        smallest box whose text matches card_re (e.g. the DOWNLOAD button of the GSTR-2B tile)."""
+        end = time.time() + timeout_s
+        while time.time() < end:
+            page = self._active_page()
+            try:
+                found = page.evaluate(self._FIND_JS, [card_re, button_re])
+                if found:
+                    page.locator('[data-gstrx="1"]').first.click(timeout=5000)
+                    page.wait_for_timeout(1000)
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            self._pump(500)
+        return False
+
+    def _debug(self, label):
+        """Save a screenshot and the visible buttons/dropdowns of the current page, for support."""
+        try:
+            page = self._active_page()
+            d = os.path.join(self.download_dir, "_debug")
+            os.makedirs(d, exist_ok=True)
+            stem = os.path.join(d, time.strftime("%Y%m%d-%H%M%S-") + re.sub(r"\W+", "_", label)[:40])
+            page.screenshot(path=stem + ".png", full_page=True)
+            info = page.evaluate("""() => {
+              const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+              return {
+                buttons: [...document.querySelectorAll('button, a, input[type=button], input[type=submit]')]
+                  .filter(vis).map(e => (e.innerText || e.value || '').trim()).filter(Boolean).slice(0, 200),
+                selects: [...document.querySelectorAll('select')].filter(vis).map(s => ({
+                  name: s.name, id: s.id, options: [...s.options].map(o => o.text.trim()).slice(0, 40)})),
+                inputs: [...document.querySelectorAll('input')].filter(vis).map(i => ({
+                  id: i.id, name: i.name, type: i.type, placeholder: i.placeholder})).slice(0, 40)};
+            }""")
+            info["url"] = page.url.split("?")[0]
+            with open(stem + ".txt", "w", encoding="utf-8") as f:
+                json.dump(info, f, indent=1, ensure_ascii=False)
+            self.log(f"Saved a screenshot of the portal page for support: {stem}.png (and .txt)")
+        except Exception as e:  # noqa: BLE001
+            self.log(f"(could not save a debug screenshot: {e})")
 
     def _is_logged_in(self):
         marks = self.sel["logged_in_url_contains"]
@@ -201,6 +273,9 @@ class PortalWorker(threading.Thread):
                 self.log("Username and password filled in. Type the CAPTCHA, click LOGIN, then enter the OTP.")
             else:
                 self.log("Username filled in. Type your password and the CAPTCHA, click LOGIN, then the OTP.")
+        elif user:
+            self._debug("login-page")
+            self.log("Couldn't find the username box on the login page – please type your login yourself.")
         else:
             self.log("Portal opened. Log in yourself (username, password, CAPTCHA, OTP). Tip: save the portal "
                      "username/password in Manage clients to have them filled in.")
@@ -212,7 +287,9 @@ class PortalWorker(threading.Thread):
             try:
                 loc = page.locator(sel).first
                 loc.wait_for(state="visible", timeout=8000)
-                loc.fill(value)
+                loc.click()
+                loc.fill("")
+                loc.press_sequentially(value, delay=25)     # real key events, as the portal's checks expect
                 return True
             except Exception:  # noqa: BLE001
                 continue
@@ -238,6 +315,7 @@ class PortalWorker(threading.Thread):
                 self.log("Logged in to GST portal.")
                 return True
             self._pump(1000)
+        self._debug("login-timeout")
         raise PortalError("Login not detected within 10 minutes.")
 
     def _ensure_login(self):
@@ -309,27 +387,43 @@ class PortalWorker(threading.Thread):
         self._ensure_login()
         page = self._open_returns_dashboard()
         q = ((m - 4) % 12) // 3 + 1
-        ok = self._select("fy_select", re.escape(fy_label(y, m)))
-        self._select("quarter_select", rf"Quarter\s*{q}\b")
-        ok = self._select("period_select", rf"^{MONTH_FULL[m - 1]}") and ok
-        if ok and self._click("search_button"):
+        fy = fy_label(y, m)
+        fy_alt = f"{fy[:4]}-{fy[:2]}{fy[5:]}"                      # 2026-27 or 2026-2027
+        ok = self._select("fy_select", rf"{re.escape(fy)}\b|{re.escape(fy_alt)}")
+        self._select("quarter_select", rf"Quarter\s*{q}\b|\bQ{q}\b")
+        ok = self._select("period_select", rf"^\s*{MONTH_FULL[m - 1]}\b") and ok
+        if ok and (self._click("search_button") or self._click_text(r"^\s*search\s*$", None, 5)):
             page.wait_for_timeout(2500)
             return True
-        self.log(f"Please select FY {fy_label(y, m)} / {MONTH_FULL[m - 1]} and click SEARCH in the browser.")
+        self._debug(f"dashboard-{fy}-{m:02d}")
+        self.log(f"Please select FY {fy} / {MONTH_FULL[m - 1]} and click SEARCH in the browser.")
         return False
 
     def _download_2b(self, y, m):
-        self._dashboard(y, m)
-        clicked = self._click("gstr2b_download", 10000) and self._click("gstr2b_generate_json", 15000)
-        if clicked:
-            self.log(f"GSTR-2B {MONTH_FULL[m - 1]} {y}: JSON requested, waiting for download…")
+        searched = self._dashboard(y, m)
+        n_before = len(self.saved)
+        tile = (self._click_text(r"^\s*download\s*$", r"GSTR\s*-?\s*2B", 15 if searched else 4)
+                or self._click("gstr2b_download", 3000))
+        gen = tile and (self._click_text(r"generate\s+json", None, 20) or self._click("gstr2b_generate_json", 3000))
+        if gen:
+            self.log(f"GSTR-2B {MONTH_FULL[m - 1]} {y}: JSON requested, waiting for the download…")
         else:
-            self.log("Could not find the GSTR-2B buttons automatically. In the browser click "
-                     "GSTR-2B > DOWNLOAD > 'Generate JSON file to download'. The file will be picked up.")
-        files = self._wait_new_download(120 if clicked else 300)
-        if not files:
-            raise PortalError("No GSTR-2B file received (2B may not be generated yet for this period).")
-        return files
+            self._debug(f"gstr2b-{m:02d}{y}")
+            self.log("Could not find the GSTR-2B buttons automatically. In the browser click GSTR-2B › DOWNLOAD › "
+                     "'Generate JSON file to download'. The file will be picked up (waiting up to 5 minutes).")
+        end = time.time() + (180 if gen else 300)
+        clicked_links = 0
+        while time.time() < end:
+            self._pump(1000)
+            if len(self.saved) > n_before:
+                return self.saved[n_before:]
+            # big 2B files: the portal shows "Click here to download - File 1, File 2…" links
+            if gen and clicked_links < 10 and self._click_text(r"click\s+here\s+to\s+download|download\s+file\s*\d",
+                                                             None, 1):
+                clicked_links += 1
+        self._debug(f"gstr2b-nofile-{m:02d}{y}")
+        raise PortalError("No GSTR-2B file received. 2B may not be generated yet for this period – a screenshot "
+                          "of the page was saved in the client's Portal files\\_debug folder.")
 
     def _upload_gstr1(self, path, y, m):
         self._dashboard(y, m)

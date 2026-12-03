@@ -33,7 +33,11 @@ def main():
     for d in out_docs + in_docs:
         print(f"  {d.direction} {d.doc_type} {d.inv_no:14} {d.gstin:16} pos={d.pos} tx={d.taxable:>10} "
               f"I={d.igst} C={d.cgst} S={d.sgst} rates={[rl.rate for rl in d.rate_lines]} {d.warnings}")
-    assert len(in_docs) == 6, "cancelled voucher must be skipped"
+    assert len(in_docs) == 8, "6 purchase vouchers + 2 GST journals (cancelled and non-GST journals skipped)"
+    j1 = next(d for d in in_docs if d.voucher_no == "J1")
+    assert (j1.doc_type, j1.inv_no, j1.party, j1.taxable, j1.cgst) == ("INV", "GS/120", "Gamma Supplies", 10000, 900)
+    j2 = next(d for d in in_docs if d.voucher_no == "J2")
+    assert (j2.doc_type, j2.inv_no, j2.taxable) == ("DN", "AT-RET-1", 1000), (j2.doc_type, j2.inv_no, j2.taxable)
     assert len(out_docs) == 6, "out-of-period voucher must be skipped"
     p6 = next(d for d in in_docs if d.voucher_no == "P6")
     assert p6.taxable == 30000, "TDS ledger must not inflate taxable value"
@@ -49,6 +53,7 @@ def main():
     assert st["AT/002/26-27"] == reco.MISMATCH
     assert st["DC-77"] == reco.BOOKS_ONLY
     assert st["GS/105"] == reco.PORTAL_ONLY
+    assert st["GS/120"] == reco.MATCHED, "journal purchase must match 2B"
     for s in reco.summarize(rows):
         print("  ", s)
 

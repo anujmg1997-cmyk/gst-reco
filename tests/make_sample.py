@@ -49,6 +49,10 @@ MASTERS = f"""<ENVELOPE><BODY><DATA><COLLECTION>
 <VOUCHERTYPE NAME="Purchase"><PARENT>Purchase</PARENT></VOUCHERTYPE>
 <VOUCHERTYPE NAME="Credit Note"><PARENT>Credit Note</PARENT></VOUCHERTYPE>
 <VOUCHERTYPE NAME="Debit Note"><PARENT>Debit Note</PARENT></VOUCHERTYPE>
+<VOUCHERTYPE NAME="Journal"><PARENT>Journal</PARENT></VOUCHERTYPE>
+<VOUCHERTYPE NAME="Expense JV"><PARENT>Journal</PARENT></VOUCHERTYPE>
+<LEDGER NAME="Office Expenses"><PARENT>Indirect Expenses</PARENT></LEDGER>
+<LEDGER NAME="Depreciation"><PARENT>Indirect Expenses</PARENT></LEDGER>
 <STOCKITEM NAME="Widget"><BASEUNITS>Nos</BASEUNITS>
  <GSTDETAILS.LIST><APPLICABLEFROM>20250401</APPLICABLEFROM><HSNCODE>84719000</HSNCODE>
   <STATEWISEDETAILS.LIST><RATEDETAILS.LIST><GSTRATEDUTYHEAD>Integrated Tax</GSTRATEDUTYHEAD><GSTRATE>18</GSTRATE></RATEDETAILS.LIST></STATEWISEDETAILS.LIST></GSTDETAILS.LIST></STOCKITEM>
@@ -95,7 +99,27 @@ def sales_items(vno, date, party, pos, items, vt="GST Sales", inter=False):
             f"<PLACEOFSUPPLY>{pos}</PLACEOFSUPPLY>{body}{inv}</VOUCHER>")
 
 
+def le_bill(name, amt, ref):
+    return (f"<ALLLEDGERENTRIES.LIST><LEDGERNAME>{name}</LEDGERNAME><AMOUNT>{amt:.2f}</AMOUNT>"
+            f"<BILLALLOCATIONS.LIST><NAME>{ref}</NAME><BILLTYPE>New Ref</BILLTYPE><AMOUNT>{amt:.2f}</AMOUNT>"
+            f"</BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST>")
+
+
+def journal(vno, date, body, vt="Journal"):
+    return (f"<VOUCHER VCHTYPE=\"{vt}\"><DATE>{date}</DATE><VOUCHERTYPENAME>{vt}</VOUCHERTYPENAME>"
+            f"<VOUCHERNUMBER>{vno}</VOUCHERNUMBER>{body}</VOUCHER>")
+
+
 VOUCHERS = "<ENVELOPE><BODY><DATA><COLLECTION>" + "".join([
+    # purchase booked in a Journal (custom 'Expense JV' type), invoice no. only in the bill allocation
+    journal("J1", "20261016", le("Office Expenses", -10000) + le("Input CGST", -900) + le("Input SGST", -900)
+            + le_bill("Gamma Supplies", 11800, "GS/120"), vt="Expense JV"),
+    # purchase return as a Journal -> debit note
+    journal("J2", "20261026", le_bill("Alpha Traders", -1180, "AT-RET-1") + le("Purchase GST", 1000)
+            + le("Input CGST", 90) + le("Input SGST", 90)),
+    # journals that are NOT GST documents
+    journal("J3", "20261031", le("Depreciation", -5000) + le("Office Expenses", 5000)),
+    journal("J4", "20261031", le("Beta Industries", -600) + le("TDS on Contract", 600)),
     purchase("P1", "20261003", "Alpha Traders", "AT/001/26-27", "20261002", 10000, cgst=900),
     purchase("P2", "20261005", "Beta Industries", "BI-552", "20261005", 50000, igst=9000),
     purchase("P3", "20261008", "Gamma Supplies", "GS 0098", "20261007", 20000, cgst=1800),   # 2B: GS/98 -> probable
@@ -137,7 +161,8 @@ GSTR2B = {"chksum": "x", "data": {"gstin": COMPANY, "rtnprd": "102026", "version
                 inv2b("BI-560", "20-10-2026", 35400, 30000, igst=5400)]},
             {"ctin": SUP_C, "trdnm": "GAMMA SUPPLIES", "inv": [
                 inv2b("GS/98/26-27", "07-10-2026", 23600, 20000, cgst=1800),
-                inv2b("GS/105", "29-10-2026", 5900, 5000, cgst=450, itcavl="N")]},
+                inv2b("GS/105", "29-10-2026", 5900, 5000, cgst=450, itcavl="N"),
+                inv2b("GS/120", "16-10-2026", 11800, 10000, cgst=900)]},
             {"ctin": gstin("29", "AAACE7777E"), "trdnm": "EPSILON TRANSPORT", "inv": [
                 inv2b("ET-12", "15-10-2026", 10500, 10000, cgst=250, rev="Y")]},
         ],

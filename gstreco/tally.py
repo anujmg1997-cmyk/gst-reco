@@ -94,7 +94,8 @@ VOUCHER_FETCH = ("DATE,VOUCHERNUMBER,VOUCHERTYPENAME,PARTYLEDGERNAME,PARTYNAME,P
                  "ALLLEDGERENTRIES.LIST,LEDGERENTRIES.LIST,ALLINVENTORYENTRIES.LIST,INVENTORYENTRIES.LIST")
 VOUCHER_FILTER = ('<SYSTEM TYPE="Formulae" NAME="GSTRVchFilter">NOT $IsCancelled AND NOT $IsOptional'
                   ' AND ($$IsSales:$VoucherTypeName OR $$IsPurchase:$VoucherTypeName OR'
-                  ' $$IsCreditNote:$VoucherTypeName OR $$IsDebitNote:$VoucherTypeName)</SYSTEM>')
+                  ' $$IsCreditNote:$VoucherTypeName OR $$IsDebitNote:$VoucherTypeName OR'
+                  ' $$IsJournal:$VoucherTypeName)</SYSTEM>')
 
 
 class TallyClient:
@@ -219,9 +220,11 @@ class TallyMasters:
                 and base not in seen and self.vtypes[base].lower() != "primary":
             seen.add(base)
             base = self.vtypes[base]
-        if base in ("Sales", "Purchase", "Credit Note", "Debit Note"):
+        if base in ("Sales", "Purchase", "Credit Note", "Debit Note", "Journal"):
             return base
         low = name.lower()   # fallback when masters are missing (file mode)
+        if "journal" in low or low in ("jv", "jrnl"):
+            return "Journal"
         if "credit" in low:
             return "Credit Note"
         if "debit" in low:
@@ -309,15 +312,64 @@ def _parse_qty(s):
     return abs(to_float(m.group(1))), m.group(2)
 
 
+def _journal_kind(lines, masters: TallyMasters):
+    """A Journal voucher counts as a GST document when it has a supplier/customer ledger AND GST ledgers.
+    Tally amounts: debit negative, credit positive.
+      creditor + GST debited  -> purchase invoice      creditor + GST credited -> debit note (purchase return)
+      debtor   + GST credited -> sales invoice         debtor   + GST debited  -> credit note
+    Journals without GST (depreciation, provisions, TDS only, set-offs) are ignored."""
+    parties = defaultdict(float)
+    kinds = {}
+    tax = 0.0
+    for name, amt in lines:
+        info = masters.ledgers.get(name)
+        if tax_head(name, info):
+            tax += amt
+        elif masters.ledger_under(name, "Sundry Creditors"):
+            parties[name] += amt
+            kinds[name] = "in"
+        elif masters.ledger_under(name, "Sundry Debtors"):
+            parties[name] += amt
+            kinds[name] = "out"
+    if not parties or abs(tax) < 0.01:
+        return None
+    party = max(parties, key=lambda k: abs(parties[k]))
+    direction = kinds[party]
+    if direction == "in":
+        dtype = "INV" if tax < 0 else "DN"
+    else:
+        dtype = "INV" if tax > 0 else "CN"
+    return direction, dtype, party, len(parties) > 1
+
+
+def _bill_ref(v, party):
+    """Invoice number from the party line's bill-wise allocation (journals often keep it there)."""
+    for e in v.findall("ALLLEDGERENTRIES.LIST") or v.findall("LEDGERENTRIES.LIST"):
+        if _txt(e, "LEDGERNAME") == party:
+            for b in e.findall("BILLALLOCATIONS.LIST"):
+                name = _txt(b, "NAME")
+                if name:
+                    return name
+    return ""
+
+
 def voucher_to_doc(v, masters: TallyMasters, company_state: str):
     vtname = _txt(v, "VOUCHERTYPENAME") or v.get("VCHTYPE", "")
     base = masters.vtype_base(vtname)
-    if base not in _BASE_MAP:
-        return None
-    direction, dtype = _BASE_MAP[base]
-    vdate = parse_date(_txt(v, "DATE"))
-    party = _txt(v, "PARTYLEDGERNAME") or _txt(v, "PARTYNAME")
     lines, inv_entries = _ledger_lines(v)
+    journal = base == "Journal"
+    many_parties = False
+    if journal:
+        kind = _journal_kind(lines, masters)
+        if not kind:
+            return None
+        direction, dtype, party, many_parties = kind
+    elif base in _BASE_MAP:
+        direction, dtype = _BASE_MAP[base]
+        party = _txt(v, "PARTYLEDGERNAME") or _txt(v, "PARTYNAME")
+    else:
+        return None
+    vdate = parse_date(_txt(v, "DATE"))
 
     heads = defaultdict(float)
     other = party_amt = 0.0
@@ -350,13 +402,18 @@ def voucher_to_doc(v, masters: TallyMasters, company_state: str):
     d.gstin = clean_gstin(_txt(v, "PARTYGSTIN") or pinfo.get("gstin", ""))
     if d.gstin and not is_valid_gstin(d.gstin):
         d.warnings.append(f"Invalid GSTIN {d.gstin}")
+    ref = _txt(v, "REFERENCE") or (_bill_ref(v, party) if journal else "")
     if direction == "in":
-        d.inv_no = _txt(v, "REFERENCE") or d.voucher_no
+        d.inv_no = ref or d.voucher_no
         d.inv_date = parse_date(_txt(v, "REFERENCEDATE")) or vdate
-        if not _txt(v, "REFERENCE"):
-            d.warnings.append("Supplier invoice no. (Reference) blank – voucher no. used")
+        if not ref:
+            d.warnings.append("Supplier invoice no. (Reference / bill ref) blank – voucher no. used")
     else:
-        d.inv_no, d.inv_date = d.voucher_no, vdate
+        d.inv_no, d.inv_date = (ref if journal and ref else d.voucher_no), vdate
+    if journal:
+        d.note = "Recorded as Journal"
+        if many_parties:
+            d.warnings.append("Journal has more than one party – check it was split correctly")
     d.pos = (state_code(_txt(v, "PLACEOFSUPPLY")) or (d.gstin[:2] if d.gstin else "")
              or state_code(_txt(v, "STATENAME")) or state_code(pinfo.get("state")) or company_state)
 
