@@ -512,7 +512,7 @@ class App(tk.Tk):
         f = tk.Frame(self, bg=C["maroon"])
         f.pack(side="bottom", fill="x")
         tk.Label(f, text=f"© {date.today().year} {OWNER}  ·  {APP_NAME} is developed and owned by {OWNER}. "
-                         f"All rights reserved.",
+                         f"All rights reserved.".replace("Ltd..", "Ltd."),
                  bg=C["maroon"], fg=C["on_maroon_muted"], font=(FONT, 8), pady=4).pack(side="left", padx=16)
         tk.Label(f, text="Review all figures before filing. Login and filing on the GST portal are done by you.",
                  bg=C["maroon"], fg=C["on_maroon_muted"], font=(FONT, 8), pady=4).pack(side="right", padx=16)

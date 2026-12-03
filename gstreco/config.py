@@ -10,7 +10,7 @@ import re
 import uuid
 
 APP_NAME = "GST ReconX"
-COMPANY = "Total Strategic Solutions Pvt. Ltd."
+COMPANY = "Total Strategic Solutions India Pvt. Ltd."
 
 APP_DIR = os.environ.get("GSTRECONX_HOME") or os.path.join(
     os.environ.get("APPDATA") or os.path.expanduser("~"), "GSTReco")

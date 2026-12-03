@@ -1,6 +1,6 @@
 # GST ReconX – Tally ↔ GST portal (Windows desktop app)
 
-*Developed and owned by Total Strategic Solutions Pvt. Ltd. All rights reserved.*
+*Developed and owned by Total Strategic Solutions India Pvt. Ltd. All rights reserved.*
 
 Pulls sales and purchase vouchers live from TallyPrime, downloads GSTR-2B / filed GSTR-1 from the GST
 portal through an assisted browser, reconciles them, builds the GSTR-1 upload JSON, and prepares a

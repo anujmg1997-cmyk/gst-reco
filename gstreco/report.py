@@ -50,7 +50,7 @@ def write_reco(path, rows, title, b2cs_rows=None, portal_label="Portal", claim=N
     ws.title = "Summary"
     ws["A1"] = title
     ws["A1"].font = Font(bold=True, size=14, color="900849")
-    ws["A2"] = "GST ReconX – developed and owned by Total Strategic Solutions Pvt. Ltd."
+    ws["A2"] = "GST ReconX – developed and owned by Total Strategic Solutions India Pvt. Ltd."
     ws["A2"].font = Font(italic=True, size=9, color="7D6872")
     hdr = ["Status", "Count", "Books taxable", "Books tax", f"{portal_label} taxable", f"{portal_label} tax"]
     _header(ws, 3, hdr)
@@ -103,7 +103,7 @@ def write_3b(path, rows, title):
     ws.title = "GSTR-3B working"
     ws["A1"] = title
     ws["A1"].font = Font(bold=True, size=14, color="900849")
-    ws["A2"] = "GST ReconX – developed and owned by Total Strategic Solutions Pvt. Ltd."
+    ws["A2"] = "GST ReconX – developed and owned by Total Strategic Solutions India Pvt. Ltd."
     ws["A2"].font = Font(italic=True, size=9, color="7D6872")
     _header(ws, 3, ["Table", "Description", "Taxable value", "IGST", "CGST", "SGST/UTGST", "Cess"])
     for i, (sec, label, v) in enumerate(rows, start=4):

@@ -6,7 +6,7 @@
 #endif
 #define MyAppName "GST ReconX"
 #define MyAppExe "GSTReconX.exe"
-#define MyPublisher "Total Strategic Solutions Pvt. Ltd."
+#define MyPublisher "Total Strategic Solutions India Pvt. Ltd."
 
 [Setup]
 ; Keep AppId the same forever - it is how updates find the existing installation.
